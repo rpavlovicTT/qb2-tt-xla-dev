@@ -99,14 +99,28 @@ else
     [[ -e "$src" ]] && BIND_ARGS+=( -v "$src:$src" )
   done
 
-  # SSH agent forwarding: if the host shell has a live agent socket (you
-  # ssh'd in with `ssh -A` or have `ForwardAgent yes` in ~/.ssh/config),
-  # forward it into the container. Your private key stays on your laptop;
-  # the container talks back through the socket. Nothing private lands on
-  # this shared box.
+  # SSH agent forwarding. Two paths:
+  #   1. (Preferred) A stable host bridge at /tmp/ssh-agent-ttuser-bridge/
+  #      maintained by tt-ssh-agent-bridge.sh (called from .bashrc on each
+  #      host login). Bind-mounting the *directory* (not the socket file)
+  #      sidesteps Docker's bind-mount-inode trap, so the container keeps
+  #      working across SSH reconnects and VS Code Remote-SSH attaches.
+  #   2. Fallback: bind-mount this session's $SSH_AUTH_SOCK directly. Works
+  #      until you reconnect — at which point the socket dies and you have
+  #      to recreate the container.
+  # Set up the bridge first if it's missing but we have an agent.
   ENV_ARGS=()
-  if [[ -n "${SSH_AUTH_SOCK:-}" && -S "${SSH_AUTH_SOCK:-}" ]]; then
-    echo ">> forwarding SSH agent ($SSH_AUTH_SOCK -> /ssh-agent in container)"
+  BRIDGE_DIR=/tmp/ssh-agent-ttuser-bridge
+  if [[ ! -S "$BRIDGE_DIR/sock" && -x "$HOME/.local/bin/tt-ssh-agent-bridge.sh" \
+        && -n "${SSH_AUTH_SOCK:-}" && -S "${SSH_AUTH_SOCK:-}" ]]; then
+    "$HOME/.local/bin/tt-ssh-agent-bridge.sh" >/dev/null 2>&1 || true
+  fi
+  if [[ -S "$BRIDGE_DIR/sock" ]]; then
+    echo ">> forwarding SSH agent via stable bridge ($BRIDGE_DIR/sock -> /ssh-agent-dir/sock)"
+    BIND_ARGS+=( -v "$BRIDGE_DIR:/ssh-agent-dir" )
+    ENV_ARGS+=( -e "SSH_AUTH_SOCK=/ssh-agent-dir/sock" )
+  elif [[ -n "${SSH_AUTH_SOCK:-}" && -S "${SSH_AUTH_SOCK:-}" ]]; then
+    echo ">> forwarding SSH agent (no bridge; using session socket directly — will go stale on reconnect)"
     BIND_ARGS+=( -v "$SSH_AUTH_SOCK:/ssh-agent" )
     ENV_ARGS+=( -e "SSH_AUTH_SOCK=/ssh-agent" )
   else

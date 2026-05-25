@@ -35,6 +35,10 @@ Copy this directory to any QB2 host that already has the HW set up
 (hugepages + `/dev/tenstorrent` nodes) and run `./run.sh`. The script
 auto-detects which bind sources exist on the host and skips missing ones.
 
+For best UX (containers that survive SSH reconnects + VS Code attaches),
+install the SSH-agent bridge on each new QB2 once — see
+[host-setup/README.md](host-setup/README.md).
+
 ## First-time tt-xla setup inside the container
 Per https://github.com/tenstorrent/tt-xla/blob/main/docs/source/getting_started.md
 (HW setup skipped — already done on the QB2 host):
