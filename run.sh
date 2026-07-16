@@ -4,8 +4,13 @@
 # Convention copied from the existing qb2-13-forge-benchmark-perf-* containers
 # on this fleet:
 #   - Per-container HOME lives at /localdev/ttuser/<container>-home
-#   - Selected host dotfiles (.ssh, .gitconfig, .bashrc, .claude*, .local) are
+#   - Selected host dotfiles (.ssh, .gitconfig, .claude*, .local) are
 #     bind-mounted on top, so identity/credentials follow the host ttuser.
+#     (.bashrc/.bash_aliases are seeded as copies, not bind-mounts, so the
+#      dotfiles' install.sh can append to them without touching the host files.)
+#   - Personal dotfiles (git@github.com:rpavlovicTT/dotfiles) are cloned +
+#     applied inside the container over the forwarded SSH agent — see
+#     apply_dotfiles / DOTFILES_REPO. Best-effort; never blocks getting a shell.
 #   - All Tenstorrent devices are passed in (tt-xla expects the whole
 #     /dev/tenstorrent dir; isolating to a single sub-device breaks tt-xla).
 #   - CAP_SYS_ADMIN + unconfined seccomp/apparmor + --init, matching the IRD
@@ -16,18 +21,24 @@
 #   ./run.sh <name>               # use a custom container name
 #   ./run.sh --build              # rebuild the image, then start
 #   ./run.sh --shell              # just exec into a running container
+#   ./run.sh --dotfiles           # (re)clone + apply the dotfiles in a running container
+#   ./run.sh --no-dotfiles        # create the container but skip dotfiles setup
 #   IMAGE=foo ./run.sh            # override image tag
 #   USER_IN=root ./run.sh         # exec as root instead of ttuser
+#   DOTFILES_REPO=<url> ./run.sh  # override the dotfiles repo to clone
 
 set -euo pipefail
 
 NAME="tt-xla-dev"
 DO_BUILD=0
 SHELL_ONLY=0
+DOTFILES=auto          # auto = apply on first create; force = re-apply now; off = skip
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --build)  DO_BUILD=1 ;;
-    --shell)  SHELL_ONLY=1 ;;
+    --build)        DO_BUILD=1 ;;
+    --shell)        SHELL_ONLY=1 ;;
+    --dotfiles)     DOTFILES=force ;;
+    --no-dotfiles)  DOTFILES=off ;;
     -h|--help)
       sed -n '2,28p' "$0"; exit 0 ;;
     *) NAME="$1" ;;
@@ -40,6 +51,77 @@ USER_IN="${USER_IN:-ttuser}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 HOST_HOME_FOR_CONTAINER="/localdev/ttuser/${NAME}-home"
 
+# Inside the container `ttuser` is uid 1000; the per-container HOME is this host
+# dir bind-mounted at /home/ttuser. If it's owned by anyone else, the container's
+# ttuser can't write to its own home ("Permission denied" on the simplest touch).
+# This happens when run.sh is invoked via sudo, or when /localdev/ttuser was
+# pre-created by root so mkdir -p inherits root ownership.
+CONTAINER_UID=1000
+CONTAINER_GID=1000
+
+# Create $HOST_HOME_FOR_CONTAINER if missing and make sure it's owned by the
+# container user (uid 1000), self-healing an already-broken root-owned home.
+ensure_home_owned() {
+  local dir="$1"
+  if [[ ! -d "$dir" ]]; then
+    mkdir -p "$dir" 2>/dev/null || sudo mkdir -p "$dir"
+  fi
+  local owner
+  owner="$(stat -c '%u' "$dir")"
+  if [[ "$owner" != "$CONTAINER_UID" ]]; then
+    echo ">> fixing ownership of $dir (uid $owner -> $CONTAINER_UID so container ttuser can write its home)"
+    if [[ "$(id -u)" -eq 0 ]]; then
+      chown "$CONTAINER_UID:$CONTAINER_GID" "$dir"
+    else
+      sudo chown "$CONTAINER_UID:$CONTAINER_GID" "$dir"
+    fi
+  fi
+  # Warn (once) if we're running under sudo — the seeded files below and any
+  # future writes would land as root; running run.sh as plain ttuser avoids this.
+  if [[ "$(id -u)" -eq 0 && -n "${SUDO_USER:-}" ]]; then
+    echo ">> note: run.sh was invoked via sudo; prefer running it as ttuser to keep home writable"
+  fi
+}
+
+# Personal dotfiles. Cloned + applied INSIDE the container so the private repo is
+# fetched over the forwarded SSH agent (the key never lands on this shared host),
+# and so install.sh's apt/oh-my-zsh/neovim steps run against the container, not
+# the host. Everything here is best-effort: no agent or no network only skips the
+# step, it never blocks you from getting a shell.
+DOTFILES_REPO="${DOTFILES_REPO:-git@github.com:rpavlovicTT/dotfiles.git}"
+DOTFILES_DIR_IN="/home/ttuser/dotfiles"
+
+apply_dotfiles() {
+  echo ">> dotfiles: setting up $DOTFILES_REPO (inside container, best-effort)"
+  # bash -c (not -lc): non-interactive, so the dotfiles' interactive auto-exec-zsh
+  # hook can't hijack this setup shell. SSH_AUTH_SOCK is inherited from the
+  # container's create-time env, so the clone uses the forwarded agent.
+  docker exec -u "$USER_IN" \
+    -e DOTFILES_REPO="$DOTFILES_REPO" -e DOTFILES_DIR="$DOTFILES_DIR_IN" \
+    "$NAME" bash -c '
+      set -u
+      if [ -d "$DOTFILES_DIR/.git" ]; then
+        echo "   already cloned -> $DOTFILES_DIR (git pull, best-effort)"
+        git -C "$DOTFILES_DIR" pull --ff-only >/dev/null 2>&1 || echo "   pull skipped"
+      elif ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=8 \
+             -T git@github.com 2>&1 | grep -qiE "successfully authenticated|^hi "; then
+        echo "   cloning via forwarded SSH agent..."
+        git clone "$DOTFILES_REPO" "$DOTFILES_DIR" || { echo "   clone failed — skipping"; exit 0; }
+      else
+        echo "   no working SSH agent in container — skipping dotfiles setup"
+        echo "   (reconnect the host with:  ssh -A ttuser@<host>  then:  ./run.sh --dotfiles)"
+        exit 0
+      fi
+      if [ -x "$DOTFILES_DIR/install.sh" ]; then
+        echo "   running install.sh (zsh / oh-my-zsh / neovim / mcfly — all best-effort)..."
+        "$DOTFILES_DIR/install.sh" || echo "   install.sh reported issues (non-fatal)"
+      fi
+      # mcfly refuses to start until its history file exists, and zsh only creates
+      # ~/.zsh_history on first write — so seed an empty one for a fresh home.
+      [ -e "$HOME/.zsh_history" ] || { touch "$HOME/.zsh_history" && chmod 600 "$HOME/.zsh_history"; }
+    ' || true
+}
+
 # --- exec into existing container if requested ---------------------------
 if [[ $SHELL_ONLY -eq 1 ]]; then
   exec docker exec -it -u "$USER_IN" -e TERM="${TERM:-xterm-256color}" -w "/home/ttuser" "$NAME" bash
@@ -51,7 +133,11 @@ if [[ $DO_BUILD -eq 1 ]] || ! docker image inspect "$IMAGE" >/dev/null 2>&1; the
   docker build -t "$IMAGE" "$HERE"
 fi
 
+# --- ensure the per-container HOME exists and is writable by ttuser ------
+ensure_home_owned "$HOST_HOME_FOR_CONTAINER"
+
 # --- start container if not running -------------------------------------
+CREATED=0
 if docker ps -a --format '{{.Names}}' | grep -qx "$NAME"; then
   state=$(docker inspect -f '{{.State.Status}}' "$NAME")
   if [[ "$state" != "running" ]]; then
@@ -59,8 +145,8 @@ if docker ps -a --format '{{.Names}}' | grep -qx "$NAME"; then
     docker start "$NAME" >/dev/null
   fi
 else
+  CREATED=1
   echo ">> creating container $NAME (home=$HOST_HOME_FOR_CONTAINER)"
-  mkdir -p "$HOST_HOME_FOR_CONTAINER"
 
   # Seed the container's home with the host's user-level CLAUDE.md so the
   # symlink at ~/.claude/CLAUDE.md (relative, ../CLAUDE.md) resolves inside.
@@ -75,6 +161,14 @@ else
   # files dropped here are live.
   if [[ -f /home/ttuser/.bash_aliases && ! -e "$HOST_HOME_FOR_CONTAINER/.bash_aliases" ]]; then
     cp /home/ttuser/.bash_aliases "$HOST_HOME_FOR_CONTAINER/.bash_aliases"
+  fi
+
+  # Seed .bashrc as a COPY rather than bind-mounting the host file: the dotfiles'
+  # install.sh appends a hook (and an interactive auto-exec of zsh) to ~/.bashrc,
+  # and a file bind-mount would write that straight back into the shared host's
+  # ~/.bashrc. A copy gives the container its own editable .bashrc to append to.
+  if [[ -f /home/ttuser/.bashrc && ! -e "$HOST_HOME_FOR_CONTAINER/.bashrc" ]]; then
+    cp /home/ttuser/.bashrc "$HOST_HOME_FOR_CONTAINER/.bashrc"
   fi
 
   # Per tt-xla docs: pass the whole /dev/tenstorrent dir, not individual nodes.
@@ -92,7 +186,6 @@ else
       /dev/shm \
       /home/ttuser/.ssh \
       /home/ttuser/.gitconfig \
-      /home/ttuser/.bashrc \
       /home/ttuser/.claude \
       /home/ttuser/.claude.json \
       /home/ttuser/.local ; do
@@ -142,6 +235,11 @@ else
     sleep infinity >/dev/null
 
   docker start "$NAME" >/dev/null
+fi
+
+# --- personal dotfiles: on first create (auto), or on demand (--dotfiles) ----
+if [[ "$DOTFILES" == "force" || ( $CREATED -eq 1 && "$DOTFILES" != "off" ) ]]; then
+  apply_dotfiles
 fi
 
 echo ">> attaching as $USER_IN (Ctrl-D to exit; container keeps running)"

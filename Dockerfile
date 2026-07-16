@@ -31,7 +31,7 @@ RUN install -dm 755 /etc/apt/keyrings \
  && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
         > /etc/apt/sources.list.d/github-cli.list \
  && apt-get update \
- && apt-get install -y --no-install-recommends gh pipx \
+ && apt-get install -y --no-install-recommends gh pipx zsh \
  && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # Install perf-report tools into a system pipx location so all users see them.
